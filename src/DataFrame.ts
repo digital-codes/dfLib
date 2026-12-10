@@ -1,5 +1,7 @@
 // src/DataFrame.ts
 
+import { Series } from "./Series.js";
+
 /**
  * Represents a row in a data frame, where each key is a column name and the value can be of any type.
  *
@@ -48,7 +50,33 @@ export class DataFrame {
    *
    * @throws {Error} If `data` is a 2D array and `columns` are not provided.
    */
-  constructor(data: Row[] | any[][], columns?: string[]) {
+  constructor(data?: Row[] | any[][] | Record<string, any[]>, columns?: string[]) {
+    // empty DataFrame (used as a class-field placeholder before loading data)
+    if (data === undefined || data === null) {
+      this.columns = columns ?? [];
+      this.data = [];
+      this.dtypes = {};
+      return;
+    }
+    // column-object input: each key is a column name, each value an array
+    if (!Array.isArray(data)) {
+      const colObj = data as Record<string, any[]>;
+      const colNames = Object.keys(colObj);
+      const rowCount = colNames.length > 0 ? colObj[colNames[0]].length : 0;
+      const rowData = Array.from({ length: rowCount }, (_, i) =>
+        Object.fromEntries(colNames.map((col) => [col, colObj[col][i]]))
+      );
+      this.columns = columns || colNames;
+      this.data = rowData.map((row) => {
+        const normalizedRow: Row = {};
+        this.columns.forEach((col) => {
+          normalizedRow[col] = row[col] !== undefined ? row[col] : null;
+        });
+        return normalizedRow;
+      });
+      this.dtypes = this.detectDtypes();
+      return;
+    }
     if (Array.isArray(data) && Array.isArray(data[0])) {
       // table input from 2D array with columns
       if (!columns)
@@ -524,7 +552,7 @@ export class DataFrame {
    * Returns the maximum value in the specified column.
    *
    * @param column - The name of the column to find the maximum value in.
-   * @returns The maximum value in the column, or NaN if the column has no numeric values.
+   * @returns The maximum value in the specified column, or NaN if the column has no numeric values.
    */
   max(column: string): number {
     const values = this.data
@@ -534,6 +562,180 @@ export class DataFrame {
       ) as number[];
     return values.length > 0 ? Math.max(...values) : NaN;
   }
+
+  /**
+   * Sample standard deviation of a column (ddof = 1, pandas/danfojs parity).
+   */
+  std(column: string): number {
+    const values = this.data
+      .map((row) => row[column])
+      .filter((value) => typeof value === "number" && !isNaN(value)) as number[];
+    if (values.length < 2) return NaN;
+    const avg = values.reduce((acc, v) => acc + v, 0) / values.length;
+    const sqSum = values.reduce((acc, v) => acc + Math.pow(v - avg, 2), 0);
+    return Math.sqrt(sqSum / (values.length - 1));
+  }
+
+  /**
+   * Median of a numeric column.
+   */
+  median(column: string): number {
+    const values = this.data
+      .map((row) => row[column])
+      .filter((value) => typeof value === "number" && !isNaN(value))
+      .sort((a, b) => a - b) as number[];
+    if (values.length === 0) return NaN;
+    const mid = Math.floor(values.length / 2);
+    return values.length % 2 === 0
+      ? (values[mid - 1] + values[mid]) / 2
+      : values[mid];
+  }
+
+  /**
+   * Most frequent value (including non-numeric columns); ties resolve to the
+   * value that reaches its count first. Returns null for an empty column.
+   */
+  mode(column: string): any {
+    const counts = new Map<any, number>();
+    let best: any = null;
+    let bestCount = 0;
+    this.data.forEach((row) => {
+      const v = row[column];
+      if (v === null || v === undefined) return;
+      const c = (counts.get(v) ?? 0) + 1;
+      counts.set(v, c);
+      if (c > bestCount) {
+        best = v;
+        bestCount = c;
+      }
+    });
+    return best;
+  }
+
+  /**
+   * Returns the values of a column as a Series (replaces danfojs df[col] access).
+   */
+  column(col: string): Series {
+    if (!this.columns.includes(col)) {
+      throw new Error(`Column "${col}" does not exist in the DataFrame`);
+    }
+    return new Series(
+      this.data.map((row) => row[col]),
+      col
+    );
+  }
+
+  /**
+   * Concatenates frames (axis 0: rows) or frames/series (axis 1: columns).
+   *
+   * axis 0 — union of columns, missing values become null.
+   * axis 1 — column stack; equal row counts required, duplicate column names
+   *          throw (rename before stacking).
+   */
+  static concat({
+    dfList,
+    axis = 0,
+  }: {
+    dfList: Array<DataFrame | Series>;
+    axis?: 0 | 1;
+  }): DataFrame {
+    if (dfList.length === 0) return new DataFrame();
+
+    if (axis === 0) {
+      const frames = dfList as DataFrame[];
+      frames.forEach((f, i) => {
+        if (!(f instanceof DataFrame)) {
+          throw new Error(`concat axis 0 requires DataFrame entries (item ${i} is a Series)`);
+        }
+      });
+      const union: string[] = [];
+      frames.forEach((f) => {
+        f.columnNames().forEach((c) => {
+          if (!union.includes(c)) union.push(c);
+        });
+      });
+      const rows: Row[] = [];
+      frames.forEach((f) => {
+        (f.toJSON(true) as Row[]).forEach((row) => {
+          const normalized: Row = {};
+          union.forEach((c) => {
+            normalized[c] = row[c] !== undefined ? row[c] : null;
+          });
+          rows.push(normalized);
+        });
+      });
+      return new DataFrame(rows, union);
+    }
+
+    // axis 1: column stack
+    const first = dfList[0] as DataFrame | Series;
+    const rowCount = first instanceof DataFrame ? first.count() : first.values.length;
+    const rows: Row[] = Array.from({ length: rowCount }, () => ({}));
+    const columns: string[] = [];
+    let seriesCounter = 0;
+    dfList.forEach((item) => {
+      if (item instanceof DataFrame) {
+        if (item.count() !== rowCount) {
+          throw new Error("concat on axis 1 requires equal row counts");
+        }
+        item.columnNames().forEach((c) => {
+          if (columns.includes(c)) {
+            throw new Error(`concat on axis 1: duplicate column "${c}" (rename before stacking)`);
+          }
+          columns.push(c);
+          const vals = item.column(c).values;
+          rows.forEach((r, i) => (r[c] = vals[i]));
+        });
+      } else {
+        let name = (item as Series).name ?? `s${seriesCounter++}`;
+        seriesCounter++;
+        if (columns.includes(name)) {
+          name = `${name}_${seriesCounter}`;
+        }
+        columns.push(name);
+        rows.forEach((r, i) => (r[name] = (item as Series).values[i]));
+      }
+    });
+    return new DataFrame(rows, columns);
+  }
+
+  /**
+   * Drops rows (axis 0) or columns (axis 1) containing any null/undefined/NaN
+   * cell. Mutates when inplace, otherwise returns a new DataFrame.
+   */
+  dropNa(options: { axis?: 0 | 1; inplace?: boolean } = {}): DataFrame {
+    const { axis = 0, inplace = false } = options;
+    const isNa = (v: any) => v === null || v === undefined || (typeof v === "number" && isNaN(v));
+
+    let next: DataFrame = this;
+    if (!inplace) {
+      next = new DataFrame(this.toJSON(true) as Row[], [...this.columns]);
+    }
+
+    if (axis === 1) {
+      const keep = next.columns.filter((c) =>
+        next.data.every((row) => !isNa(row[c]))
+      );
+      const dropped = next.columns.filter((c) => !keep.includes(c));
+      if (dropped.length > 0) {
+        next.dropColsInPlace(dropped);
+      }
+    } else {
+      next.data = next.data.filter((row) => !next.columns.some((c) => isNa(row[c])));
+    }
+    return next;
+  }
+
+  // drop columns in place (shared by dropNa and rename/drop flows)
+  private dropColsInPlace(columns: string[]): void {
+    this.columns = this.columns.filter((c) => !columns.includes(c));
+    this.data = this.data.map((row) => {
+      const newRow = { ...row };
+      columns.forEach((c) => delete newRow[c]);
+      return newRow;
+    });
+  }
+
 
   /**
    * Selects specific columns from the DataFrame and returns a new DataFrame containing only those columns.
@@ -593,7 +795,7 @@ export class DataFrame {
   join(
     other: DataFrame,
     on: string | string[],
-    how: "inner" | "left" = "inner"
+    how: "inner" | "left" | "outer" = "inner"
   ): DataFrame {
     const joinedData: Row[] = [];
     const otherData = other.toJSON() as Row[];
@@ -625,19 +827,22 @@ export class DataFrame {
           joinedData.push({ ...row, ...updatedMatch });
         });
         //      } else if (how === 'left' || how === 'outer') {
-      } else if (how === "left") {
+      } else if (how === "left" || how === "outer") {
         joinedData.push(row);
       }
     });
-    /*
-    if (how === 'right' || how === 'outer') {
+
+    if (how === "outer") {
+      // append right-side rows without a left match, null-filled on missing
+      // left columns (key columns keep their right-side values)
       otherData.forEach((otherRow) => {
         if (!this.data.some((row) => isMatch(row, otherRow))) {
-          joinedData.push(otherRow);
+          const merged: Row = {};
+          this.columns.forEach((c) => (merged[c] = null));
+          joinedData.push({ ...merged, ...otherRow });
         }
       });
     }
-    */
 
     return new DataFrame(joinedData);
   }
